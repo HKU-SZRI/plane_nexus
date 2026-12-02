@@ -9,6 +9,8 @@ import pytest
 from rest_framework import status
 
 from plane.db.models import Project, ProjectMember, State, User, WorkspaceMember
+from plane.db.models.api import APIToken
+from rest_framework.test import APIClient
 
 
 @pytest.fixture
@@ -231,3 +233,109 @@ class TestProjectListCreateAPIEndpoint:
         # The dispatch was attempted but its failure was swallowed by
         # transaction.on_commit(robust=True).
         mocked_activity.delay.assert_called_once()
+
+
+@pytest.mark.contract
+class TestProjectDetailAPIEndpoint:
+    """Contract tests for GET /api/v1/workspaces/{slug}/projects/{pk}/."""
+
+    def get_url(self, workspace_slug, project_id):
+        return f"/api/v1/workspaces/{workspace_slug}/projects/{project_id}/"
+
+    def _client_for_role(self, workspace, role):
+        unique_id = uuid4().hex[:8]
+        user = User.objects.create(
+            email=f"role-{role}-{unique_id}@plane.so",
+            username=f"role_{role}_{unique_id}",
+            first_name="Role",
+            last_name=str(role),
+        )
+        user.set_password("test-password")
+        user.save()
+        WorkspaceMember.objects.create(workspace=workspace, member=user, role=role)
+        token = APIToken.objects.create(
+            user=user,
+            label=f"Token {unique_id}",
+            token=f"plane_api_{uuid4().hex}",
+        )
+        client = APIClient()
+        client.credentials(HTTP_X_API_KEY=token.token)
+        return user, client
+
+    @pytest.mark.django_db
+    def test_workspace_admin_can_retrieve_private_project_without_membership(
+        self, api_key_client, workspace
+    ):
+        """Workspace admins can retrieve private projects they have not joined."""
+        private_project = Project.objects.create(
+            name="Admin Visible Private Project",
+            identifier="AVP",
+            network=0,
+            workspace=workspace,
+        )
+
+        response = api_key_client.get(self.get_url(workspace.slug, private_project.id))
+
+        assert response.status_code == status.HTTP_200_OK
+        assert str(response.data["id"]) == str(private_project.id)
+        assert response.data["archived_at"] is None
+
+    @pytest.mark.django_db
+    def test_workspace_member_visibility_on_project_detail(self, workspace):
+        """Regular members can retrieve public projects and joined private projects,
+        but not unjoined private projects."""
+        member, client = self._client_for_role(workspace, role=15)
+        unjoined_private = Project.objects.create(
+            name="Hidden Private",
+            identifier="HPRV",
+            network=0,
+            workspace=workspace,
+        )
+        joined_private = Project.objects.create(
+            name="Joined Private",
+            identifier="JPRV",
+            network=0,
+            workspace=workspace,
+        )
+        ProjectMember.objects.create(
+            workspace=workspace,
+            project=joined_private,
+            member=member,
+            role=15,
+        )
+        public_project = Project.objects.create(
+            name="Public Project",
+            identifier="PUB",
+            network=2,
+            workspace=workspace,
+        )
+
+        assert client.get(self.get_url(workspace.slug, unjoined_private.id)).status_code == status.HTTP_404_NOT_FOUND
+        assert client.get(self.get_url(workspace.slug, joined_private.id)).status_code == status.HTTP_200_OK
+        assert client.get(self.get_url(workspace.slug, public_project.id)).status_code == status.HTTP_200_OK
+
+    @pytest.mark.django_db
+    def test_workspace_guest_visibility_on_project_detail(self, workspace):
+        """Guests can only retrieve projects they have joined."""
+        guest, client = self._client_for_role(workspace, role=5)
+        public_project = Project.objects.create(
+            name="Guest Hidden Public",
+            identifier="GHP",
+            network=2,
+            workspace=workspace,
+        )
+        joined_private = Project.objects.create(
+            name="Guest Joined Private",
+            identifier="GJP",
+            network=0,
+            workspace=workspace,
+        )
+        ProjectMember.objects.create(
+            workspace=workspace,
+            project=joined_private,
+            member=guest,
+            role=5,
+        )
+
+        assert client.get(self.get_url(workspace.slug, public_project.id)).status_code == status.HTTP_404_NOT_FOUND
+        assert client.get(self.get_url(workspace.slug, joined_private.id)).status_code == status.HTTP_200_OK

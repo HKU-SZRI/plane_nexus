@@ -49,7 +49,13 @@ from plane.api.serializers import (
     ProjectCreateSerializer,
     ProjectUpdateSerializer,
 )
-from plane.app.permissions import ProjectBasePermission, ProjectMemberPermission, WorkSpaceAdminPermission, ROLE
+from plane.app.permissions import (
+    ProjectBasePermission,
+    ProjectMemberPermission,
+    WorkSpaceAdminPermission,
+    ROLE,
+    is_trusted_nexus_call,
+)
 from plane.utils.openapi import (
     project_docs,
     PROJECT_ID_PARAMETER,
@@ -72,6 +78,40 @@ from plane.utils.openapi import (
     ARCHIVED_RESPONSE,
     UNARCHIVED_RESPONSE,
 )
+
+
+def _filter_visible_projects(projects, slug, request):
+    # Keep project visibility aligned with the internal session API:
+    # workspace admins (and trusted Nexus calls) can see every project,
+    # while members and guests remain limited to projects they joined
+    # (plus public projects for regular members).
+    if is_trusted_nexus_call(request):
+        return projects
+
+    workspace_role = (
+        WorkspaceMember.objects.filter(
+            workspace__slug=slug,
+            member=request.user,
+            is_active=True,
+        )
+        .values_list("role", flat=True)
+        .first()
+    )
+
+    if workspace_role == ROLE.ADMIN.value:
+        return projects
+    if workspace_role == ROLE.MEMBER.value:
+        return projects.filter(
+            Q(
+                project_projectmember__member=request.user,
+                project_projectmember__is_active=True,
+            )
+            | Q(network=2)
+        )
+    return projects.filter(
+        project_projectmember__member=request.user,
+        project_projectmember__is_active=True,
+    )
 
 
 class ProjectListCreateAPIEndpoint(BaseAPIView):
@@ -136,31 +176,7 @@ class ProjectListCreateAPIEndpoint(BaseAPIView):
             .distinct()
         )
 
-        # Keep project visibility aligned with the internal session API:
-        # workspace admins can see every project, while members and guests
-        # remain limited to projects they joined (plus public projects for
-        # regular members).
-        workspace_role = WorkspaceMember.objects.filter(
-            workspace__slug=self.kwargs.get("slug"),
-            member=self.request.user,
-            is_active=True,
-        ).values_list("role", flat=True).first()
-
-        if workspace_role == ROLE.GUEST.value:
-            projects = projects.filter(
-                project_projectmember__member=self.request.user,
-                project_projectmember__is_active=True,
-            )
-        elif workspace_role == ROLE.MEMBER.value:
-            projects = projects.filter(
-                Q(
-                    project_projectmember__member=self.request.user,
-                    project_projectmember__is_active=True,
-                )
-                | Q(network=2)
-            )
-
-        return projects
+        return _filter_visible_projects(projects, self.kwargs.get("slug"), self.request)
 
     @project_docs(
         operation_id="list_projects",
@@ -363,15 +379,8 @@ class ProjectDetailAPIEndpoint(BaseAPIView):
     use_read_replica = True
 
     def get_queryset(self):
-        return (
+        projects = (
             Project.objects.filter(workspace__slug=self.kwargs.get("slug"))
-            .filter(
-                Q(
-                    project_projectmember__member=self.request.user,
-                    project_projectmember__is_active=True,
-                )
-                | Q(network=2)
-            )
             .select_related("workspace", "workspace__owner", "default_assignee", "project_lead")
             .annotate(
                 is_member=Exists(
@@ -421,6 +430,7 @@ class ProjectDetailAPIEndpoint(BaseAPIView):
             .order_by(self.kwargs.get("order_by", "-created_at"))
             .distinct()
         )
+        return _filter_visible_projects(projects, self.kwargs.get("slug"), self.request)
 
     @project_docs(
         operation_id="retrieve_project",
