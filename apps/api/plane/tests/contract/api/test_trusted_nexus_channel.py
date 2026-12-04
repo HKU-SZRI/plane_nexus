@@ -309,3 +309,50 @@ def test_trusted_non_member_project_update_reads_back_by_workspace(nexus_signing
     project.refresh_from_db()
     assert (project.name, project.description) == ("Renamed by Unit Admin", "New scope")
     assert activity.call_args.kwargs["model_id"] == str(project.id)
+
+
+@pytest.mark.contract
+@pytest.mark.django_db
+def test_trusted_member_project_update_keeps_the_member_reply(nexus_signing_keys):
+    """A member's trusted update answers with the same fields as their own read.
+
+    The settings page replaces its cache with this reply; reading every trusted
+    update back by workspace dropped member_role, is_member and the totals, so
+    a Project Lead's form turned read-only after one save.
+    """
+    private_key, public_key = nexus_signing_keys
+    owner = UserFactory(username=f"owner-{uuid4().hex}")
+    actor = UserFactory(username=f"actor-{uuid4().hex}")
+    workspace = WorkspaceFactory(owner=owner, slug="trusted-member-update-workspace")
+    WorkspaceMemberFactory(workspace=workspace, member=actor, role=15)
+    project = ProjectFactory(workspace=workspace, network=0, created_by=owner, updated_by=owner)
+    ProjectMemberFactory(project=project, member=actor, role=20)
+    api_token = APIToken.objects.create(user=actor, token=f"lead-{uuid4().hex}")
+    path = f"/api/v1/workspaces/{workspace.slug}/projects/{project.id}/"
+
+    member_client = APIClient()
+    member_client.credentials(HTTP_X_API_KEY=api_token.token)
+    with patch("plane.api.middleware.api_authentication.cache.add", return_value=True):
+        before = member_client.get(path)
+    assert before.status_code == status.HTTP_200_OK
+
+    body = json.dumps({"description": "New scope"}, separators=(",", ":")).encode()
+    trusted_client = APIClient()
+    trusted_client.credentials(
+        HTTP_X_NEXUS_TRUST_TOKEN=sign_request(
+            private_key, actor.id, path, body, method="PATCH", workspace_slug=workspace.slug
+        )
+    )
+    with (
+        override_settings(NEXUS_TRUSTED_JWT_PUBLIC_KEY=public_key.decode()),
+        patch("plane.api.middleware.api_authentication.cache.add", return_value=True),
+        patch("plane.api.views.project.model_activity.delay"),
+    ):
+        response = trusted_client.generic("PATCH", path, body, content_type="application/json")
+
+    assert response.status_code == status.HTTP_200_OK
+    after = response.json()
+    assert set(after) == set(before.json())
+    assert (after["member_role"], after["is_member"]) == (20, True)
+    assert after["total_members"] == before.json()["total_members"]
+    assert after["description"] == "New scope"

@@ -511,15 +511,15 @@ class ProjectDetailAPIEndpoint(BaseAPIView):
                             is_default=True,
                         )
 
-                if is_trusted_nexus_call(request):
+                project = self.get_queryset().filter(pk=serializer.instance.id).first()
+                if project is None and is_trusted_nexus_call(request):
                     # Nexus authorized this write and may let a non-member manage
                     # the project (a Unit Admin renaming a private Organization
                     # project). The member-or-public queryset finds nothing for
                     # that actor, so read it back by workspace instead of failing
-                    # with 500 after the save.
+                    # with 500 after the save. Members keep the annotated reply
+                    # (member_role, is_member, total_members, ...).
                     project = Project.objects.filter(pk=serializer.instance.id, workspace__slug=slug).first()
-                else:
-                    project = self.get_queryset().filter(pk=serializer.instance.id).first()
 
                 model_activity.delay(
                     model_name="project",
