@@ -49,7 +49,13 @@ from plane.api.serializers import (
     ProjectCreateSerializer,
     ProjectUpdateSerializer,
 )
-from plane.app.permissions import ProjectBasePermission, ProjectMemberPermission, WorkSpaceAdminPermission, ROLE
+from plane.app.permissions import (
+    ProjectBasePermission,
+    ProjectMemberPermission,
+    WorkSpaceAdminPermission,
+    ROLE,
+    is_trusted_nexus_call,
+)
 from plane.utils.openapi import (
     project_docs,
     PROJECT_ID_PARAMETER,
@@ -505,7 +511,15 @@ class ProjectDetailAPIEndpoint(BaseAPIView):
                             is_default=True,
                         )
 
-                project = self.get_queryset().filter(pk=serializer.instance.id).first()
+                if is_trusted_nexus_call(request):
+                    # Nexus authorized this write and may let a non-member manage
+                    # the project (a Unit Admin renaming a private Organization
+                    # project). The member-or-public queryset finds nothing for
+                    # that actor, so read it back by workspace instead of failing
+                    # with 500 after the save.
+                    project = Project.objects.filter(pk=serializer.instance.id, workspace__slug=slug).first()
+                else:
+                    project = self.get_queryset().filter(pk=serializer.instance.id).first()
 
                 model_activity.delay(
                     model_name="project",

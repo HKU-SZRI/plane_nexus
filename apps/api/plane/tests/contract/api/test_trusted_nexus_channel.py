@@ -271,3 +271,41 @@ def test_trusted_guest_can_use_base_viewset_invitation_route(nexus_signing_keys)
     assert response.status_code == status.HTTP_201_CREATED
     invitation = WorkspaceMemberInvite.objects.get(email=email, workspace=workspace)
     assert invitation.created_by_id == actor.id
+
+
+@pytest.mark.contract
+@pytest.mark.django_db
+def test_trusted_non_member_project_update_reads_back_by_workspace(nexus_signing_keys):
+    """Nexus lets a non-member Unit Admin rename a private Organization project.
+
+    The update used to be saved and then read back through the member-or-public
+    queryset, which found nothing for that actor and failed with 500.
+    """
+    private_key, public_key = nexus_signing_keys
+    owner = UserFactory(username=f"owner-{uuid4().hex}")
+    actor = UserFactory(username=f"actor-{uuid4().hex}")
+    workspace = WorkspaceFactory(owner=owner, slug="trusted-project-update-workspace")
+    WorkspaceMemberFactory(workspace=workspace, member=actor, role=15)
+    project = ProjectFactory(workspace=workspace, network=0, created_by=owner, updated_by=owner)
+    path = f"/api/v1/workspaces/{workspace.slug}/projects/{project.id}/"
+    body = json.dumps({"name": "Renamed by Unit Admin", "description": "New scope"}, separators=(",", ":")).encode()
+
+    trusted_client = APIClient()
+    trusted_client.credentials(
+        HTTP_X_NEXUS_TRUST_TOKEN=sign_request(
+            private_key, actor.id, path, body, method="PATCH", workspace_slug=workspace.slug
+        )
+    )
+    with (
+        override_settings(NEXUS_TRUSTED_JWT_PUBLIC_KEY=public_key.decode()),
+        patch("plane.api.middleware.api_authentication.cache.add", return_value=True),
+        patch("plane.api.views.project.model_activity.delay") as activity,
+    ):
+        response = trusted_client.generic("PATCH", path, body, content_type="application/json")
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()["id"] == str(project.id)
+    assert response.json()["name"] == "Renamed by Unit Admin"
+    project.refresh_from_db()
+    assert (project.name, project.description) == ("Renamed by Unit Admin", "New scope")
+    assert activity.call_args.kwargs["model_id"] == str(project.id)
