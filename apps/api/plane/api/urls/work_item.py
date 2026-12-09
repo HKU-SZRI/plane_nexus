@@ -74,6 +74,11 @@ old_url_patterns = [
         name="issue-relation",
     ),
     path(
+        "workspaces/<str:slug>/projects/<uuid:project_id>/issues/<uuid:issue_id>/remove-relation/",
+        IssueRelationV1ViewSet.as_view({"post": "remove_relation"}),
+        name="issue-remove-relation",
+    ),
+    path(
         "workspaces/<str:slug>/projects/<uuid:project_id>/issues/<uuid:issue_id>/sub-issues/",
         SubIssuesV1Endpoint.as_view(http_method_names=["get", "post"]),
         name="sub-issues",
